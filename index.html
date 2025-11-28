@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Fractales IFS · (expo + zoom + paneo)</title>
+<style>
+  :root { --bg:#0b1226; --fg:#e5e7eb; --panel:#0e1530; --stroke:#334b74; --v:#60a5fa; --cur:#34d399; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Arial;
+    display: grid; place-items: center; min-height: 100vh; padding: 16px;
+  }
+  .wrap { width: min(900px, 96vw); }
+  .bar {
+    display:flex; gap:10px; align-items:center; justify-content:space-between; flex-wrap: wrap;
+    margin-bottom:10px;
+  }
+  .btn {
+    appearance: none; border:1px solid #233053; background:#101a33; color:var(--fg);
+    padding:8px 12px; border-radius:10px; font-weight:700; cursor:pointer; font-size:13px;
+  }
+  .btn.primary { background:#1e40af; border-color:#1e40af; }
+  .btn.primary:disabled { opacity:.5; cursor:not-allowed; }
+  .btn.stop { background:#7f1d1d; border-color:#7f1d1d; }
+  .btn.reset { background:#374151; border-color:#374151; }
+  .muted { color:#a7b0c0; font-size:13px; }
+  select {
+    background:#101a33; color:var(--fg); border:1px solid #233053; border-radius:10px; padding:6px 8px;
+  }
+  svg {
+    width: 90vmin; height: 90vmin; max-width: 100%;
+    border: 1px solid #1f2937; border-radius: 12px; background: var(--panel);
+    display:block; margin-inline:auto;
+    user-select: none;
+  }
+  text { fill: var(--fg); font-weight: 600; font-size: 14px; user-select:none; }
+  .controls { display:flex; align-items:center; gap:10px; flex-wrap: wrap; }
+  input[type="range"] { accent-color:#3b82f6; cursor:pointer; }
+  .small { font-size:12px; color:#cbd5e1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <div class="muted">· <strong>Click</strong> dentro de la figura para punto inicial<br>· <strong>Espacio</strong> iniciar/parar · <strong>1–6</strong> vértice<br>· <strong>Arrastra</strong> para moverte (paneo) con zoom</div>
+    <div class="controls">
+      <label class="muted">Figura:
+        <select id="shape">
+          <option value="triangle" selected>Triángulo</option>
+          <option value="square">Cuadrado</option>
+          <option value="pentagon">Pentágono</option>
+          <option value="hexagon">Hexágono</option>
+        </select>
+      </label>
+      <button id="startBtn" class="btn primary">Iniciar</button>
+      <button id="stopBtn" class="btn stop" disabled>Parar</button>
+      <button id="resetBtn" class="btn reset">Reiniciar</button>
+      <label class="muted">Velocidad:
+        <input type="range" id="speed" min="1" max="100" value="2">
+        <span id="speedVal" class="small"></span>
+      </label>
+      <label class="muted">Zoom:
+        <input type="range" id="zoom" min="100" max="600" value="100">
+        <span id="zoomVal" class="small">1.00×</span>
+      </label>
+      <label class="muted">r:
+        <input type="range" id="ratio" min="30" max="70" value="50">
+        <span id="ratioVal" class="small">0.50</span>
+      </label>
+      <span class="muted">Iteraciones: <span id="it">0</span></span>
+    </div>
+  </div>
+
+  <svg id="board" viewBox="0 0 600 600" aria-label="Figura interactiva">
+    <!-- Grupo transformado (zoom + paneo) -->
+    <g id="scene">
+      <polygon id="tri" fill="none" stroke="#334b74" stroke-width="2" />
+      <g id="midpoints"></g>
+      <g id="current"></g>
+      <g id="vertices"></g>
+    </g>
+  </svg>
+</div>
+
+<script>
+(() => {
+  const svg = document.getElementById('board');
+  const scene = document.getElementById('scene');
+  const tri = document.getElementById('tri');
+  const gMids = document.getElementById('midpoints');
+  const gCur = document.getElementById('current');
+  const gVerts = document.getElementById('vertices');
+  const itEl = document.getElementById('it');
+
+  const shapeSel = document.getElementById('shape');
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn  = document.getElementById('stopBtn');
+  const resetBtn = document.getElementById('resetBtn');
+
+  const speedSlider = document.getElementById('speed');
+  const speedVal = document.getElementById('speedVal');
+  const zoomSlider = document.getElementById('zoom');
+  const zoomVal = document.getElementById('zoomVal');
+
+  const ratioSlider = document.getElementById('ratio');
+  const ratioVal = document.getElementById('ratioVal');
+  let r = parseInt(ratioSlider.value, 10) / 100; // 0.30..0.70
+
+  // Modelo en viewBox 600x600
+  const pad = 60;
+  const s = 600 - pad*2;
+  const h = s * Math.sqrt(3) / 2;
+
+  // Estados geométricos (se rellenan en applyShape)
+  let V = [];           // vértices [{x,y}, ...]
+  let VNames = [];      // etiquetas ['A','B',...]
+  let centroid = {x:0,y:0};
+
+  let currentPoint = null;
+  let iters = 0;
+
+  // Animación fluida
+  let running = false;
+  let rafId = null;
+  let lastTime = null;
+  let stepBudget = 0;
+  let cps = 0; // pasos por segundo
+
+  // Zoom + Paneo
+  let k = 1;      // escala
+  let tx = 0, ty = 0; // paneo en unidades de modelo
+  let panning = false;
+  let lastClient = { x: 0, y: 0 };
+  let dragged = false;
+
+  // Velocidad (exponencial, exp=7)
+  function stepsPerSecond(speed) {
+    const min = 1, max = 10000;
+    const exp = 7;
+    const t = Math.pow((speed - 1) / 99, exp);
+    return min + (max - min) * t;
+  }
+
+  // Utilidades
+  function randomInTriangle(a, b, c) {
+    let u = Math.random(), v = Math.random();
+    if (u + v > 1) { u = 1 - u; v = 1 - v; }
+    return { x: a.x + u*(b.x - a.x) + v*(c.x - a.x),
+             y: a.y + u*(b.y - a.y) + v*(c.y - a.y) };
+  }
+  function randomInSquare(minX, minY, maxX, maxY) {
+    return { x: minX + Math.random()*(maxX-minX),
+             y: minY + Math.random()*(maxY-minY) };
+  }
+
+  // mid con fracción r
+  const mid = (p, q) => ({
+    x: p.x + r * (q.x - p.x),
+    y: p.y + r * (q.y - p.y)
+  });
+
+  // Polígono & centroid
+  function polygonPointsStr(vertices) {
+    return vertices.map(p => `${p.x},${p.y}`).join(' ');
+  }
+  function polygonCentroid(vertices) {
+    let x=0, y=0;
+    vertices.forEach(p => { x+=p.x; y+=p.y; });
+    return { x: x/vertices.length, y: y/vertices.length };
+  }
+
+  // Test punto-en-polígono (ray casting)
+  function pointInPolygon(pt, vertices) {
+    let inside = false;
+    for (let i=0, j=vertices.length-1; i<vertices.length; j=i++) {
+      const xi=vertices[i].x, yi=vertices[i].y;
+      const xj=vertices[j].x, yj=vertices[j].y;
+      const intersect = ((yi>pt.y)!==(yj>pt.y)) &&
+                        (pt.x < (xj-xi)*(pt.y-yi)/(yj-yi) + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  // Regular n-gon centrado en (cx,cy), radio r, rotación (rad)
+  function regularPolygon(n, cx, cy, rad, rot = -Math.PI/2) {
+    const verts = [];
+    for (let i=0; i<n; i++) {
+      const a = rot + i * 2*Math.PI / n;
+      verts.push({ x: cx + rad * Math.cos(a), y: cy + rad * Math.sin(a) });
+    }
+    return verts;
+  }
+
+  // Aplicar figura (triángulo, cuadrado, pentágono, hexágono)
+  function applyShape(kind) {
+    if (kind === 'triangle') {
+      const A = { x: 300,        y: 540 - h };
+      const B = { x: 300 - s/2,  y: 540 };
+      const C = { x: 300 + s/2,  y: 540 };
+      V = [A,B,C];
+      VNames = ['A','B','C'];
+    } else if (kind === 'square') {
+      const minX = 300 - s/2, maxX = 300 + s/2;
+      const minY = 540 - s,   maxY = 540;
+      const A = { x: minX, y: minY };
+      const B = { x: maxX, y: minY };
+      const C = { x: maxX, y: maxY };
+      const D = { x: minX, y: maxY };
+      V = [A,B,C,D];
+      VNames = ['A','B','C','D'];
+    } else if (kind === 'pentagon') {
+      const cx = 300, cy = 540 - s/2, rad = s/2;
+      V = regularPolygon(5, cx, cy, rad, -Math.PI/2); // vértice arriba
+      VNames = ['A','B','C','D','E'];
+    } else if (kind === 'hexagon') {
+      const cx = 300, cy = 540 - s/2, rad = s/2;
+      V = regularPolygon(6, cx, cy, rad, -Math.PI/2); // vértice arriba
+      VNames = ['A','B','C','D','E','F'];
+    }
+
+    tri.setAttribute('points', polygonPointsStr(V));
+    centroid = polygonCentroid(V);
+    renderVertices();
+    reset(true); // true => no tocar zoom/pan
+  }
+
+  function renderVertices() {
+    gVerts.innerHTML = '';
+    V.forEach((p, i) => {
+      const circle = document.createElementNS('http://www.w3.org/2000/svg','circle');
+      circle.setAttribute('cx', p.x);
+      circle.setAttribute('cy', p.y);
+      circle.setAttribute('r', 6);
+      circle.setAttribute('fill', '#60a5fa');
+      circle.style.cursor = 'pointer';
+      circle.addEventListener('click', () => chooseVertex(i));
+      gVerts.appendChild(circle);
+
+      const label = document.createElementNS('http://www.w3.org/2000/svg','text');
+      label.setAttribute('x', p.x + 10);
+      label.setAttribute('y', p.y + 4);
+      label.textContent = VNames[i];
+      gVerts.appendChild(label);
+    });
+  }
+
+  // Conversión de clic pantalla -> modelo
+  function clientToModel(clientX, clientY) {
+    const pt = svg.createSVGPoint();
+    pt.x = clientX; pt.y = clientY;
+    const toSvgRoot = svg.getScreenCTM().inverse();
+    const pSvg = pt.matrixTransform(toSvgRoot);
+    const toModel = scene.getCTM().inverse();
+    const pModel = pSvg.matrixTransform(toModel);
+    return { x: pModel.x, y: pModel.y };
+  }
+
+  // Paneo con ratón
+  svg.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    panning = true;
+    dragged = false;
+    lastClient = { x: e.clientX, y: e.clientY };
+  });
+  svg.addEventListener('mousemove', (e) => {
+    if (!panning) return;
+    const dxScreen = e.clientX - lastClient.x;
+    const dyScreen = e.clientY - lastClient.y;
+    if (Math.abs(dxScreen) + Math.abs(dyScreen) > 2) dragged = true;
+    tx += dxScreen / k;
+    ty += dyScreen / k;
+    lastClient = { x: e.clientX, y: e.clientY };
+    applyTransform();
+  });
+  svg.addEventListener('mouseup', () => { panning = false; });
+  svg.addEventListener('mouseleave', () => { panning = false; });
+
+  // Click (si no hubo drag) para punto inicial
+  svg.addEventListener('click', (e) => {
+    if (dragged) return;
+    const p = clientToModel(e.clientX, e.clientY);
+    if (!pointInPolygon(p, V)) return;
+    if (!currentPoint) setCurrentPoint(p);
+  });
+
+  function chooseVertex(idx) {
+    if (!currentPoint) return;
+    stepTowards(idx);
+    itEl.textContent = String(iters);
+  }
+
+  function stepTowards(idx) {
+    const vtx = V[idx];
+    const m = mid(currentPoint, vtx);
+    drawMidpoint(m);
+    setCurrentPoint(m);
+    iters++;
+  }
+
+  function drawMidpoint(p) {
+    const c = document.createElementNS('http://www.w3.org/2000/svg','circle');
+    c.setAttribute('cx', p.x);
+    c.setAttribute('cy', p.y);
+    c.setAttribute('r', 1);     // tamaño de punto fijo
+    c.setAttribute('fill', '#60a5fa');
+    gMids.appendChild(c);
+  }
+
+  function setCurrentPoint(p) {
+    currentPoint = p;
+    gCur.innerHTML = '';
+    const c = document.createElementNS('http://www.w3.org/2000/svg','circle');
+    c.setAttribute('cx', p.x);
+    c.setAttribute('cy', p.y);
+    c.setAttribute('r', 5);     // punto verde actual
+    c.setAttribute('fill', '#34d399');
+    gCur.appendChild(c);
+  }
+
+  // Transform: paneo + zoom alrededor del centroide
+  function applyTransform() {
+    scene.setAttribute('transform',
+      `translate(${tx},${ty}) translate(${centroid.x},${centroid.y}) scale(${k}) translate(${-centroid.x},${-centroid.y})`
+    );
+    zoomVal.textContent = k.toFixed(2) + '×';
+  }
+
+  // Bucle animación
+  function loop(ts) {
+    if (!running) return;
+    if (lastTime == null) lastTime = ts;
+    const dt = (ts - lastTime) / 1000;
+    lastTime = ts;
+
+    if (!currentPoint) {
+      // punto inicial aleatorio según figura
+      if (V.length === 3) {
+        setCurrentPoint(randomInTriangle(V[0],V[1],V[2]));
+      } else {
+        // bounding box + rechazo (rápido para polígonos convexos)
+        const xs = V.map(p=>p.x), ys = V.map(p=>p.y);
+        const minX = Math.min(...xs), maxX = Math.max(...xs);
+        const minY = Math.min(...ys), maxY = Math.max(...ys);
+        let p;
+        do { p = randomInSquare(minX,minY,maxX,maxY); } while (!pointInPolygon(p, V));
+        setCurrentPoint(p);
+      }
+    }
+
+    stepBudget += cps * dt;
+    let count = 0;
+    while (stepBudget >= 1) {
+      const idx = (Math.random()*V.length)|0;
+      stepTowards(idx);
+      stepBudget -= 1;
+      if (++count > 10000) { stepBudget = 0; break; }
+    }
+
+    itEl.textContent = String(iters);
+    rafId = requestAnimationFrame(loop);
+  }
+
+  // Controles
+  function start() {
+    if (running) return;
+    running = true;
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    lastTime = null;
+    cps = stepsPerSecond(parseInt(speedSlider.value));
+    rafId = requestAnimationFrame(loop);
+  }
+  function stop() {
+    if (!running) return;
+    running = false;
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+  function reset(keepView=false) {
+    stop();
+    gMids.innerHTML = '';
+    gCur.innerHTML = '';
+    currentPoint = null;
+    iters = 0;
+    stepBudget = 0;
+    itEl.textContent = '0';
+    if (!keepView) {
+      k = 1; tx = 0; ty = 0;
+      zoomSlider.value = 100;
+    }
+    applyTransform();
+  }
+
+  startBtn.addEventListener('click', start);
+  stopBtn.addEventListener('click', stop);
+  resetBtn.addEventListener('click', () => reset(false));
+
+  speedSlider.addEventListener('input', () => {
+    speedVal.textContent = speedSlider.value;
+    cps = stepsPerSecond(parseInt(speedSlider.value));
+  });
+
+  // Zoom (1×..6×)
+  zoomSlider.addEventListener('input', () => {
+    k = Math.max(1, Math.min(6, parseInt(zoomSlider.value) / 100));
+    applyTransform();
+  });
+
+  // r en vivo
+  ratioSlider.addEventListener('input', () => {
+    r = parseInt(ratioSlider.value, 10) / 100;
+    ratioVal.textContent = r.toFixed(2);
+  });
+
+  // Cambiar figura
+  shapeSel.addEventListener('change', () => {
+    applyShape(shapeSel.value);
+  });
+
+  // Atajos
+  window.addEventListener('keydown', (e) => {
+    if (e.key === ' ') {
+      e.preventDefault();
+      if (running) stop(); else start();
+    }
+    if (!currentPoint) return;
+    const n = V.length;
+    if (e.key >= '1' && e.key <= '9') {
+      const idx = parseInt(e.key,10) - 1;
+      if (idx >= 0 && idx < n) chooseVertex(idx);
+    }
+  });
+
+  // Inicializa con triángulo
+  applyShape('triangle');
+  speedVal.textContent = speedSlider.value;
+  ratioVal.textContent = r.toFixed(2);
+})();
+</script>
+</body>
+</html>
